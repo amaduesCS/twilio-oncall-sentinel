@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OnCall Sentinel — Twilio ConversationRelay War-Room HUD</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1220'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%2310b981' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23ef4444'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="pulse-ring"></span>
+          <span class="pulse-core"></span>
+        </div>
+        <div class="brand-copy">
+          <h1>ONCALL SENTINEL</h1>
+          <span class="brand-sub">TWILIO CONVERSATIONRELAY · VOICE WAR-ROOM HOTLINE</span>
+        </div>
+      </div>
+
+      <div class="topbar-telemetry">
+        <div class="pill pill-neutral" id="hud-ws-pill" title="War-Room HUD WebSocket">
+          <span class="dot dot-emerald" id="hud-ws-dot"></span>
+          <span id="hud-ws-label">HUD WS: CONNECTING</span>
+        </div>
+
+        <div class="pill pill-mono" id="incident-id-pill">INC-STANDBY</div>
+
+        <div class="severity-badge sev-standby" id="severity-badge">STANDBY</div>
+
+        <div class="pill pill-mono" id="bargein-pill" title="Caller Mid-Sentence Barge-In Interrupts Handled">
+          BARGE-INS: <strong id="bargein-count">0</strong>
+        </div>
+
+        <div class="pill pill-cyan" id="llm-mode-pill">ENGINE: SIMULATION</div>
+
+        <button class="btn-ghost" id="btn-reset" type="button" title="Reset incident session">
+          Reset
+        </button>
+      </div>
+    </header>
+
+    <main class="deck">
+      <!-- LEFT COLUMN: CONVERSATIONRELAY SIMULATOR & OUTBOUND DIALER -->
+      <section class="panel col-simulator">
+        <div class="panel-header">
+          <div>
+            <h2>ConversationRelay Simulator</h2>
+            <p class="panel-meta">Speaks live Twilio JSON frames on <code>/ws/conversation</code></p>
+          </div>
+          <span class="status-chip chip-idle" id="sim-status-chip">OFFLINE</span>
+        </div>
+
+        <div class="panel-body scroll-y">
+          <!-- Call Control & Live Waveform -->
+          <div class="call-stage">
+            <div class="call-stage-row">
+              <button class="btn-primary" id="btn-sim-connect" type="button">
+                Connect Voice Call
+              </button>
+              <label class="toggle-tts" title="Optional browser speech synthesis for agent tokens">
+                <input type="checkbox" id="chk-browser-tts" />
+                <span>Voice Audio</span>
+              </label>
+            </div>
+            <div class="waveform-wrap">
+              <canvas id="voice-waveform" width="330" height="52"></canvas>
+              <div class="waveform-caption">
+                <span id="waveform-state">Awaiting Twilio setup handshake…</span>
+                <span class="mono-dim" id="active-call-sid">—</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Barge-In Interrupt Controls -->
+          <div class="barge-box">
+            <div class="section-label">
+              <span>TRUE MID-SENTENCE BARGE-IN</span>
+              <span class="mono-dim">interruptible="true"</span>
+            </div>
+            <div class="barge-actions">
+              <button class="btn-danger" id="btn-barge-in" type="button" disabled>
+                ⚡ Barge-In Interrupt
+              </button>
+              <button
+                class="btn-danger-outline"
+                id="btn-barge-pivot"
+                type="button"
+                disabled
+                title="Interrupt current agent stream and immediately speak a SEV-1 escalation + patch command"
+              >
+                ⚡ Cut In → SEV-1 + Patch
+              </button>
+            </div>
+          </div>
+
+          <!-- Quick Incident Scenario Chips -->
+          <div class="sim-block">
+            <div class="section-label">
+              <span>1-CLICK INCIDENT SCENARIOS</span>
+              <span class="mono-dim">sends prompt</span>
+            </div>
+            <div class="scenario-grid">
+              <button
+                class="chip-btn"
+                type="button"
+                data-scenario="audit-vault"
+              >
+                <strong>Audit VaultWithdraw</strong>
+                <span>Reentrancy + tx.origin</span>
+              </button>
+              <button
+                class="chip-btn"
+                type="button"
+                data-scenario="probe-health"
+              >
+                <strong>Probe Endpoint Health</strong>
+                <span>Live HTTP latency &amp; TLS</span>
+              </button>
+              <button
+                class="chip-btn"
+                type="button"
+                data-scenario="audit-bridge"
+              >
+                <strong>Audit BridgeRelayer</strong>
+                <span>Sig replay + delegatecall</span>
+              </button>
+              <button
+                class="chip-btn"
+                type="button"
+                data-scenario="postmortem"
+              >
+                <strong>Draft Postmortem</strong>
+                <span>GitHub Issue + PagerDuty</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Custom Caller Utterance -->
+          <form class="sim-form" id="sim-prompt-form">
+            <label class="section-label" for="sim-prompt-input">
+              <span>CALLER VOICE PROMPT</span>
+              <span class="mono-dim">type &amp; press Enter</span>
+            </label>
+            <div class="input-row">
+              <input
+                id="sim-prompt-input"
+                type="text"
+                placeholder="e.g., Audit PriceOracleRouter and escalate to SEV-1"
+                autocomplete="off"
+              />
+              <button class="btn-accent" id="btn-sim-send" type="submit">Send</button>
+            </div>
+          </form>
+
+          <!-- DTMF Touch-Tone Keypad -->
+          <div class="sim-block">
+            <div class="section-label">
+              <span>DTMF KEYPAD</span>
+              <span class="mono-dim">dtmfDetection="true"</span>
+            </div>
+            <div class="dtmf-grid">
+              <button class="dtmf-btn" type="button" data-digit="1">
+                <strong>1</strong><span>SEV-1</span>
+              </button>
+              <button class="dtmf-btn" type="button" data-digit="2">
+                <strong>2</strong><span>Patch</span>
+              </button>
+              <button class="dtmf-btn" type="button" data-digit="3">
+                <strong>3</strong><span>Postmortem</span>
+              </button>
+              <button class="dtmf-btn" type="button" data-digit="4">
+                <strong>4</strong><span>Probe</span>
+              </button>
+              <button class="dtmf-btn dtmf-end" type="button" data-digit="0">
+                <strong>0</strong><span>End</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Outbound Twilio PSTN Call Form -->
+          <form class="outbound-box" id="outbound-form">
+            <div class="section-label">
+              <span>OUTBOUND TWILIO PSTN CALL</span>
+              <span class="mono-dim" id="twilio-mode-tag">SANDBOX</span>
+            </div>
+            <div class="input-row">
+              <input
+                id="outbound-phone"
+                type="tel"
+                placeholder="+14155550199"
+                value="+14155550199"
+                autocomplete="off"
+              />
+              <button class="btn-secondary" id="btn-outbound-call" type="submit">
+                Dial
+              </button>
+            </div>
+            <div class="outbound-status" id="outbound-status" aria-live="polite">
+              POST /api/call — uses Twilio Voice REST API when env vars are set.
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- CENTER COLUMN: STREAMING VOICE TRANSCRIPT & WIRE-TAP -->
+      <section class="panel col-transcript">
+        <div class="panel-header">
+          <div class="tab-bar" role="tablist">
+            <button
+              class="tab-btn active"
+              id="tab-transcript"
+              type="button"
+              role="tab"
+              aria-selected="true"
+            >
+              Live Voice Transcript
+            </button>
+            <button
+              class="tab-btn"
+              id="tab-wiretap"
+              type="button"
+              role="tab"
+              aria-selected="false"
+            >
+              Twilio Wire-Tap <span class="tab-count" id="wiretap-count">0</span>
+            </button>
+          </div>
+          <span class="mono-dim" id="incident-title-bar">War-Room Hotline Ready</span>
+        </div>
+
+        <!-- Live Barge-In Indicator Banner -->
+        <div class="barge-banner hidden" id="barge-banner">
+          <div class="barge-banner-icon">⚡</div>
+          <div class="barge-banner-copy">
+            <strong>BARGE-IN INTERRUPT HANDLED</strong>
+            <span id="barge-banner-detail">Aborted stale LLM stream cleanly.</span>
+          </div>
+          <span class="barge-banner-tag" id="barge-banner-tools">0 bg tools preserved</span>
+        </div>
+
+        <div class="panel-body scroll-y" id="view-transcript">
+          <div class="transcript-feed" id="transcript-feed">
+            <div class="empty-state">
+              <p class="empty-title">Hotline Ready for Live Voice Triage</p>
+              <p class="empty-sub">
+                Click <strong>Connect Voice Call</strong> or any scenario chip on the left to stream genuine
+                Twilio ConversationRelay WebSocket frames, trigger real async diagnostics, and test mid-sentence
+                barge-in interrupts.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-body scroll-y hidden" id="view-wiretap">
+          <div class="wiretap-feed" id="wiretap-feed">
+            <div class="empty-state">
+              <p class="empty-title">No ConversationRelay Frames Yet</p>
+              <p class="empty-sub">
+                Raw JSON frames (<code>setup</code>, <code>prompt</code>, <code>text</code>,
+                <code>interrupt</code>, <code>dtmf</code>, <code>end</code>) will stream here in real time.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: ASYNC TOOL CARDS & ARTIFACT INSPECTOR -->
+      <section class="panel col-artifacts">
+        <!-- Async Tool Queue -->
+        <div class="subpanel tools-pane">
+          <div class="panel-header">
+            <div>
+              <h2>Live Async War-Room Tools</h2>
+              <p class="panel-meta">Zero dead air · survive barge-in interrupts</p>
+            </div>
+            <span class="status-chip chip-idle" id="tools-active-chip">0 RUNNING</span>
+          </div>
+          <div class="tools-list scroll-y" id="tools-list">
+            <div class="empty-compact">
+              No tool executions yet. Trigger a contract audit, endpoint health probe, or postmortem.
+            </div>
+          </div>
+        </div>
+
+        <!-- Tabbed Inspector: Solidity Patch / Endpoint Probe / Postmortem -->
+        <div class="subpanel inspector-pane">
+          <div class="panel-header">
+            <div class="tab-bar" role="tablist">
+              <button class="tab-btn active" id="tab-art-audit" type="button">
+                Solidity Patch
+              </button>
+              <button class="tab-btn" id="tab-art-probe" type="button">
+                Endpoint Probe
+              </button>
+              <button class="tab-btn" id="tab-art-postmortem" type="button">
+                Postmortem
+              </button>
+            </div>
+            <button class="btn-ghost-sm hidden" id="btn-copy-artifact" type="button">
+              Copy
+            </button>
+          </div>
+
+          <div class="inspector-body scroll-y">
+            <div id="artifact-audit">
+              <div class="empty-compact">
+                Run <code>audit_solidity_snippet</code> (e.g., VaultWithdraw, BridgeRelayer, or PriceOracleRouter)
+                to inspect invariant violations and unified Solidity remediation diffs.
+              </div>
+            </div>
+
+            <div id="artifact-probe" class="hidden">
+              <div class="empty-compact">
+                Run <code>check_endpoint_health</code> to measure live HTTP status, latency, TLS, and security headers.
+              </div>
+            </div>
+
+            <div id="artifact-postmortem" class="hidden">
+              <div class="empty-compact">
+                Run <code>draft_incident_postmortem</code> (or press DTMF <code>3</code>) for ready-to-paste GitHub
+                Issue and PagerDuty incident reports.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

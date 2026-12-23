@@ -1,0 +1,29 @@
+{
+  "name": "twilio-oncall-sentinel",
+  "version": "1.0.0",
+  "description": "OnCall Sentinel — Real-Time Twilio ConversationRelay Voice Incident & Smart-Contract War-Room Hotline",
+  "type": "module",
+  "main": "server/index.mjs",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "dev": "node --watch server/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "twilio",
+    "conversation-relay",
+    "voice-ai",
+    "incident-response",
+    "solidity-audit",
+    "websocket",
+    "barge-in",
+    "hackathon"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
