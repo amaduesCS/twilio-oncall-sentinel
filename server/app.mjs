@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,6 +10,7 @@ import { WarRoomHud } from "./hud.mjs";
 import { attachConversationRelay } from "./relay.mjs";
 import {
   buildConversationRelayTwiml,
+  resolveBasePath,
   resolveExternalRequestUrl,
   resolveWebSocketUrl,
   triggerOutboundCall,
@@ -57,7 +59,20 @@ function sendJson(res, statusCode, data) {
   res.end(body);
 }
 
-function serveStatic(req, res, pathname) {
+function stripRoutePrefix(rawPathname, config) {
+  const prefixes = [];
+  if (config.basePath) prefixes.push(config.basePath);
+  if (!prefixes.includes("/oncall")) prefixes.push("/oncall");
+  for (const prefix of prefixes) {
+    if (rawPathname === prefix) return "/";
+    if (rawPathname.startsWith(`${prefix}/`)) {
+      return rawPathname.slice(prefix.length) || "/";
+    }
+  }
+  return rawPathname;
+}
+
+function serveStatic(req, res, pathname, config) {
   const safePath = pathname === "/" ? "/index.html" : pathname;
   const resolved = path.resolve(PUBLIC_DIR, `.${safePath}`);
   if (!resolved.startsWith(PUBLIC_DIR)) {
@@ -73,11 +88,23 @@ function serveStatic(req, res, pathname) {
       return;
     }
     const ext = path.extname(resolved).toLowerCase();
+    let payload = content;
+    if (safePath === "/index.html" && req.headers["x-oncall-proxy"] === "mcp") {
+      let html = content.toString("utf8");
+      html = html
+        .replace('href="./styles.css"', 'href="/mcp?app=oncall&amp;p=/styles.css"')
+        .replace('src="./app.js"', 'src="/mcp?app=oncall&amp;p=/app.js"');
+      if (config.publicWsHost) {
+        const wsMeta = `<meta name="oncall-ws-base" content="wss://${config.publicWsHost}" />`;
+        html = html.replace("</head>", `    ${wsMeta}\n  </head>`);
+      }
+      payload = Buffer.from(html, "utf8");
+    }
     res.writeHead(200, {
       "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
       "X-Content-Type-Options": "nosniff",
     });
-    res.end(content);
+    res.end(payload);
   });
 }
 
@@ -90,9 +117,42 @@ export function createSentinelServer(configOverrides = {}) {
   const wssConversation = new WebSocketServer({ noServer: true });
   const wssHud = new WebSocketServer({ noServer: true });
 
+  // Lightweight virtual WebSocket bridge for HTTP-only reverse proxies (e.g. ourano.us/mcp?app=oncall)
+  let httpSimSocket = null;
+  function getOrCreateHttpSimSocket() {
+    if (httpSimSocket && httpSimSocket.readyState === 1) return httpSimSocket;
+    const sock = new EventEmitter();
+    sock.readyState = 1;
+    sock.outboundFrames = [];
+    sock.send = (raw) => {
+      try {
+        sock.outboundFrames.push(JSON.parse(raw));
+        if (sock.outboundFrames.length > 100) sock.outboundFrames.shift();
+      } catch {}
+    };
+    sock.close = () => {
+      if (sock.readyState !== 1) return;
+      sock.readyState = 3;
+      activeConversationClients = Math.max(0, activeConversationClients - 1);
+      sock.emit("close");
+    };
+    activeConversationClients += 1;
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : config.port;
+    const defaultHealthUrl = `http://127.0.0.1:${port}/health`;
+    attachConversationRelay(sock, { config, hud, defaultHealthUrl });
+    httpSimSocket = sock;
+    return sock;
+  }
+
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    const pathname = reqUrl.pathname;
+    if (reqUrl.pathname === "/oncall" && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(301, { Location: "/oncall/" });
+      res.end();
+      return;
+    }
+    const pathname = stripRoutePrefix(reqUrl.pathname, config);
 
     // 1. Live Health Check Endpoint (also ideal self-probe target)
     if (pathname === "/health" && req.method === "GET") {
@@ -174,7 +234,32 @@ export function createSentinelServer(configOverrides = {}) {
     }
 
     if (pathname === "/api/reset" && req.method === "POST") {
+      if (httpSimSocket) {
+        httpSimSocket.close();
+        httpSimSocket = null;
+      }
       return sendJson(res, 200, { ok: true, state: hud.reset() });
+    }
+
+    // 3b. HTTP ConversationRelay Bridge (for proxies without WS Upgrade)
+    if (pathname === "/api/sim/frame" && req.method === "POST") {
+      const rawBody = await readBody(req).catch(() => "{}");
+      let frame = {};
+      try {
+        frame = JSON.parse(rawBody || "{}");
+      } catch {
+        return sendJson(res, 400, { ok: false, error: "Invalid JSON frame" });
+      }
+      if (frame.type === "disconnect") {
+        if (httpSimSocket) {
+          httpSimSocket.close();
+          httpSimSocket = null;
+        }
+        return sendJson(res, 200, { ok: true, state: hud.getSnapshot() });
+      }
+      const sock = getOrCreateHttpSimSocket();
+      sock.emit("message", Buffer.from(JSON.stringify(frame), "utf8"));
+      return sendJson(res, 200, { ok: true, state: hud.getSnapshot() });
     }
 
     // 4. Outbound Twilio Voice Call Trigger
@@ -198,7 +283,11 @@ export function createSentinelServer(configOverrides = {}) {
           : "") ||
         req.headers.host ||
         `localhost:${config.port}`;
-      const twimlUrl = `${proto}://${host}/twiml`;
+      const basePath = resolveBasePath(req, config);
+      const twimlUrl =
+        req.headers["x-oncall-proxy"] === "mcp"
+          ? `${proto}://${host}/mcp?app=oncall&p=/twiml`
+          : `${proto}://${host}${basePath}/twiml`;
 
       const result = await triggerOutboundCall({
         config,
@@ -220,7 +309,7 @@ export function createSentinelServer(configOverrides = {}) {
 
     // 5. Static Web HUD Assets
     if (req.method === "GET" || req.method === "HEAD") {
-      return serveStatic(req, res, pathname);
+      return serveStatic(req, res, pathname, config);
     }
 
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -230,11 +319,12 @@ export function createSentinelServer(configOverrides = {}) {
   // WebSocket Upgrade Routing: /ws/conversation (Twilio ConversationRelay) & /ws/hud (Web HUD)
   server.on("upgrade", (req, socket, head) => {
     const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    if (reqUrl.pathname === "/ws/conversation") {
+    const wsPathname = stripRoutePrefix(reqUrl.pathname, config);
+    if (wsPathname === "/ws/conversation") {
       wssConversation.handleUpgrade(req, socket, head, (ws) => {
         wssConversation.emit("connection", ws, req);
       });
-    } else if (reqUrl.pathname === "/ws/hud") {
+    } else if (wsPathname === "/ws/hud") {
       wssHud.handleUpgrade(req, socket, head, (ws) => {
         wssHud.emit("connection", ws, req);
       });

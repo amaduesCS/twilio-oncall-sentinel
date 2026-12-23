@@ -107,10 +107,29 @@ export function verifyTwilioSignature({ authToken, signature, url, params = {} }
 }
 
 /**
+ * Resolves an optional reverse-proxy mount prefix (e.g. "/oncall").
+ */
+export function resolveBasePath(req, config) {
+  const hdr =
+    typeof req.headers["x-forwarded-prefix"] === "string"
+      ? req.headers["x-forwarded-prefix"].split(",")[0].trim()
+      : "";
+  const raw = hdr || config.basePath || "";
+  if (!raw || raw === "/") return "";
+  const cleaned = "/" + raw.replace(/^\/+|\/+$/g, "");
+  return /^\/[a-zA-Z0-9/_-]+$/.test(cleaned) ? cleaned : "";
+}
+
+/**
  * Resolves the public WebSocket URL for Twilio ConversationRelay based on
- * PUBLIC_HOST or proxy headers (X-Forwarded-Host / Host).
+ * PUBLIC_WS_HOST, PUBLIC_HOST, or proxy headers (X-Forwarded-Host / Host / X-Forwarded-Prefix).
  */
 export function resolveWebSocketUrl(req, config) {
+  const isMcpProxy = req.headers["x-oncall-proxy"] === "mcp";
+  if (isMcpProxy && config.publicWsHost) {
+    return `wss://${config.publicWsHost}/ws/conversation`;
+  }
+  const basePath = resolveBasePath(req, config);
   const rawHost =
     config.publicHost ||
     (typeof req.headers["x-forwarded-host"] === "string"
@@ -118,7 +137,7 @@ export function resolveWebSocketUrl(req, config) {
       : "") ||
     req.headers.host ||
     `localhost:${config.port}`;
-  return `wss://${rawHost}/ws/conversation`;
+  return `wss://${rawHost}${basePath}/ws/conversation`;
 }
 
 /**
@@ -137,7 +156,13 @@ export function resolveExternalRequestUrl(req, config) {
     req.headers.host ||
     `localhost:${config.port}`;
   const proto = protoHeader || (config.publicHost ? "https" : "http");
-  return `${proto}://${host}${req.url}`;
+  const basePath = resolveBasePath(req, config);
+  const reqPath = req.url || "/";
+  if (req.headers["x-oncall-proxy"] === "mcp") {
+    return `${proto}://${host}/mcp?app=oncall&p=${encodeURIComponent(reqPath)}`;
+  }
+  const fullPath = basePath && !reqPath.startsWith(basePath) ? `${basePath}${reqPath}` : reqPath;
+  return `${proto}://${host}${fullPath}`;
 }
 
 /**

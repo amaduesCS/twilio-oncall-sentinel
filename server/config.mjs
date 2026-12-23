@@ -83,6 +83,8 @@ export function loadConfig(overrides = {}) {
     port: Number(overrides.port ?? env.PORT ?? 3080),
     host: overrides.host ?? env.HOST ?? "0.0.0.0",
     publicHost: (overrides.publicHost ?? env.PUBLIC_HOST ?? "").replace(/^https?:\/\//i, "").replace(/\/+$/, ""),
+    basePath: (overrides.basePath ?? env.PUBLIC_BASE_PATH ?? "").replace(/\/+$/, ""),
+    publicWsHost: (overrides.publicWsHost ?? env.PUBLIC_WS_HOST ?? "").replace(/^(https?|wss?):\/\//i, "").replace(/\/+$/, ""),
     twilioAccountSid,
     twilioAuthToken,
     twilioPhoneNumber,

@@ -10,8 +10,21 @@
  */
 
 const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-const HUD_WS_URL = `${wsProto}//${location.host}/ws/hud`;
-const RELAY_WS_URL = `${wsProto}//${location.host}/ws/conversation`;
+const isMcpProxy = new URLSearchParams(location.search).get("app") === "oncall";
+const basePath = isMcpProxy
+  ? ""
+  : location.pathname.replace(/\/index\.html$/i, "").replace(/\/+$/, "");
+const wsBaseMeta = document.querySelector('meta[name="oncall-ws-base"]')?.getAttribute("content")?.replace(/\/+$/, "") || "";
+const WS_BASE = wsBaseMeta || `${wsProto}//${location.host}${basePath}`;
+const HUD_WS_URL = `${WS_BASE}/ws/hud`;
+const RELAY_WS_URL = `${WS_BASE}/ws/conversation`;
+
+function apiUrl(routePath) {
+  if (isMcpProxy) {
+    return `/mcp?app=oncall&p=${encodeURIComponent(routePath)}`;
+  }
+  return `${basePath}${routePath}`;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -68,6 +81,8 @@ const ui = {
 
 let hudWs = null;
 let relayWs = null;
+let httpRelayConnected = false;
+let hudPollTimer = null;
 let hudState = null;
 let activeArtifactTab = "audit";
 let currentStreamBuffer = "";
@@ -91,6 +106,28 @@ function fmtTime(iso) {
 // 1. LIVE WAR-ROOM HUD WEBSOCKET (/ws/hud)
 // ============================================================================
 function connectHudWs() {
+  if (isMcpProxy && !wsBaseMeta) {
+    // HTTP-only proxy mode (e.g. ourano.us/mcp?app=oncall): live poll /api/state
+    const poll = async () => {
+      try {
+        const res = await fetch(apiUrl("/api/state"), { cache: "no-store" });
+        if (res.ok) {
+          hudState = await res.json();
+          ui.hudWsDot.className = "dot dot-emerald";
+          ui.hudWsLabel.textContent = "HUD: LIVE (HTTP BRIDGE)";
+          renderAll();
+        }
+      } catch {
+        ui.hudWsDot.className = "dot dot-amber";
+        ui.hudWsLabel.textContent = "HUD: RECONNECTING";
+      }
+      const fast = Boolean(hudState?.activeCall?.speaking || (hudState?.activeCall?.activeToolsCount || 0) > 0);
+      hudPollTimer = setTimeout(poll, fast ? 260 : 1200);
+    };
+    poll();
+    return;
+  }
+
   hudWs = new WebSocket(HUD_WS_URL);
 
   hudWs.addEventListener("open", () => {
@@ -215,6 +252,44 @@ function handleHudEvent(msg) {
 // 2. LIVE CONVERSATIONRELAY SIMULATOR (/ws/conversation)
 // ============================================================================
 function ensureRelayConnected() {
+  if (isMcpProxy && !wsBaseMeta) {
+    if (httpRelayConnected) return Promise.resolve({ httpBridge: true });
+    const callSid = `CA_SIM_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
+    const sessionId = `VX_SIM_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
+    return fetch(apiUrl("/api/sim/frame"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "setup",
+        sessionId,
+        callSid,
+        accountSid: "AC_SIMULATOR_DEMO",
+        from: "+14155550199",
+        to: "+18005550100",
+        direction: "inbound",
+        callStatus: "in-progress",
+        customParameters: { source: "browser-warroom-http-bridge" },
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        httpRelayConnected = true;
+        if (data?.state) {
+          hudState = data.state;
+          renderAll();
+        }
+        ui.simStatusChip.textContent = "LIVE CALL";
+        ui.simStatusChip.className = "status-chip chip-live";
+        ui.btnSimConnect.textContent = "Hang Up Voice Call";
+        ui.btnSimConnect.classList.add("connected");
+        ui.waveformState.textContent = "ConversationRelay active (HTTP bridge) — listening for prompt";
+        ui.activeCallSid.textContent = callSid;
+        ui.btnBargeIn.disabled = false;
+        ui.btnBargePivot.disabled = false;
+        return { httpBridge: true };
+      });
+  }
+
   return new Promise((resolve, reject) => {
     if (relayWs && relayWs.readyState === WebSocket.OPEN) {
       resolve(relayWs);
@@ -304,9 +379,46 @@ function disconnectRelay() {
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
   }
+  if (isMcpProxy && !wsBaseMeta) {
+    if (httpRelayConnected) {
+      httpRelayConnected = false;
+      fetch(apiUrl("/api/sim/frame"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "disconnect" }),
+      }).catch(() => {});
+    }
+    ui.simStatusChip.textContent = "OFFLINE";
+    ui.simStatusChip.className = "status-chip chip-idle";
+    ui.btnSimConnect.textContent = "Connect Voice Call";
+    ui.btnSimConnect.classList.remove("connected");
+    ui.waveformState.textContent = "Awaiting Twilio setup handshake…";
+    ui.btnBargeIn.disabled = true;
+    ui.btnBargePivot.disabled = true;
+    return;
+  }
   if (relayWs) {
     relayWs.close();
     relayWs = null;
+  }
+}
+
+async function sendRelayFrame(frame) {
+  if (isMcpProxy && !wsBaseMeta) {
+    const res = await fetch(apiUrl("/api/sim/frame"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(frame),
+    });
+    const data = await res.json().catch(() => null);
+    if (data?.state) {
+      hudState = data.state;
+      renderAll();
+    }
+    return;
+  }
+  if (relayWs && relayWs.readyState === WebSocket.OPEN) {
+    relayWs.send(JSON.stringify(frame));
   }
 }
 
@@ -316,18 +428,17 @@ async function sendCallerPrompt(text) {
   await ensureRelayConnected();
   currentStreamBuffer = "";
   streamStartedAt = Date.now();
-  relayWs.send(
-    JSON.stringify({
-      type: "prompt",
-      voicePrompt: cleaned,
-      lang: "en-US",
-      last: true,
-    })
-  );
+  await sendRelayFrame({
+    type: "prompt",
+    voicePrompt: cleaned,
+    lang: "en-US",
+    last: true,
+  });
 }
 
 async function sendBargeInInterrupt(followUpPrompt = null) {
-  if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
+  const active = (isMcpProxy && !wsBaseMeta) ? httpRelayConnected : (relayWs && relayWs.readyState === WebSocket.OPEN);
+  if (!active) return;
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
   }
@@ -337,13 +448,11 @@ async function sendBargeInInterrupt(followUpPrompt = null) {
     "Agent speech interrupted mid-stream";
   const durationMs = streamStartedAt ? Math.max(120, Date.now() - streamStartedAt) : 450;
 
-  relayWs.send(
-    JSON.stringify({
-      type: "interrupt",
-      utteranceUntilInterrupt: heard,
-      durationUntilInterruptMs: durationMs,
-    })
-  );
+  await sendRelayFrame({
+    type: "interrupt",
+    utteranceUntilInterrupt: heard,
+    durationUntilInterruptMs: durationMs,
+  });
   currentStreamBuffer = "";
   ui.waveformState.textContent = "⚡ Barge-in interrupt dispatched — stream aborted";
 
@@ -357,12 +466,10 @@ async function sendBargeInInterrupt(followUpPrompt = null) {
 async function sendDtmfDigit(digit) {
   await ensureRelayConnected();
   currentStreamBuffer = "";
-  relayWs.send(
-    JSON.stringify({
-      type: "dtmf",
-      digit: String(digit),
-    })
-  );
+  await sendRelayFrame({
+    type: "dtmf",
+    digit: String(digit),
+  });
 }
 
 // ============================================================================
@@ -706,7 +813,7 @@ function startWaveformLoop() {
     ctx.clearRect(0, 0, w, h);
 
     const isSpeaking = Boolean(hudState?.activeCall?.speaking);
-    const isConnected = Boolean(relayWs && relayWs.readyState === WebSocket.OPEN);
+    const isConnected = Boolean(httpRelayConnected || (relayWs && relayWs.readyState === WebSocket.OPEN));
     const isFlashing = performance.now() < bargeFlashUntil;
 
     const barW = Math.floor((w - 16) / bars);
@@ -741,7 +848,8 @@ function startWaveformLoop() {
 // 5. EVENT BINDINGS
 // ============================================================================
 ui.btnSimConnect.addEventListener("click", () => {
-  if (relayWs && relayWs.readyState === WebSocket.OPEN) {
+  const active = (isMcpProxy && !wsBaseMeta) ? httpRelayConnected : (relayWs && relayWs.readyState === WebSocket.OPEN);
+  if (active) {
     disconnectRelay();
   } else {
     ensureRelayConnected();
@@ -769,7 +877,7 @@ document.querySelectorAll("[data-scenario]").forEach((btn) => {
     const scenario = btn.getAttribute("data-scenario");
     const prompts = {
       "audit-vault": "Sentinel, VaultWithdraw is losing ETH — audit VaultWithdraw immediately!",
-      "probe-health": `Check endpoint health on ${location.origin}/health right now`,
+      "probe-health": `Check endpoint health on ${location.origin}${apiUrl("/health")} right now`,
       "audit-bridge": "Inspect BridgeRelayer for signature replay and delegatecall vulnerabilities",
       postmortem: "Draft the incident postmortem with GitHub Issue and PagerDuty summary",
     };
@@ -789,7 +897,7 @@ ui.outboundForm.addEventListener("submit", async (e) => {
   ui.outboundStatus.textContent = "Dispatching Twilio Voice REST request…";
   ui.outboundStatus.className = "outbound-status";
   try {
-    const res = await fetch("/api/call", {
+    const res = await fetch(apiUrl("/api/call"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ to }),
@@ -813,7 +921,7 @@ ui.outboundForm.addEventListener("submit", async (e) => {
 
 ui.btnReset.addEventListener("click", async () => {
   disconnectRelay();
-  await fetch("/api/reset", { method: "POST" });
+  await fetch(apiUrl("/api/reset"), { method: "POST" });
 });
 
 ui.tabTranscript.addEventListener("click", () => {
