@@ -14,7 +14,7 @@
 - **Live Interactive Demo URL:** `https://ourano.us/mcp?app=oncall`
   - **Health Check:** `GET https://ourano.us/mcp?app=oncall&p=/health`
   - **Official Twilio TwiML Webhook:** `POST https://ourano.us/mcp?app=oncall&p=/twiml`
-- **Public Open-Source GitHub Repository (MIT):** `https://github.com/Shah-Limon/twilio-oncall-sentinel`
+- **Public Open-Source GitHub Repository (MIT):** `https://github.com/amaduesCS/twilio-oncall-sentinel`
 - **Demo Video File (Upload to YouTube / Vimeo / Loom & paste link on Devpost):** `dist/oncall-sentinel-demo.mp4` (`1280×720`, 30fps H.264 + 48kHz stereo AAC, live call shown within first 10 seconds!)
 - **Built With:**
   `twilio-voice`, `twilio-conversationrelay`, `elevenlabs`, `deepgram`, `node.js`, `websockets`, `javascript`, `html5`, `css3`, `solidity`, `canvas`, `http`
